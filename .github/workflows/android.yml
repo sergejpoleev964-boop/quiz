@@ -1,27 +1,49 @@
-name: Build APK
+name: Собрать APK
+
 on:
   workflow_dispatch:
   push:
     branches: [main]
+
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
       - uses: actions/checkout@v4
-      - name: Unpack project
+
+      - name: Распаковать проект
         run: unzip -o project.zip -d .
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
-      - name: Accept Android licenses
+
+      - name: Принять лицензии Android
         run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
+
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.9
-      - name: Build debug APK
-        run: gradle assembleDebug --no-daemon
-      - uses: actions/upload-artifact@v4
+
+      - name: Подготовить ключ подписи
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 --decode > app/kvizard-release.jks
+          test -s app/kvizard-release.jks
+
+      - name: Собрать подписанный Release APK
+        env:
+          KEYSTORE_FILE: kvizard-release.jks
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: gradle assembleRelease --no-daemon
+
+      - name: Загрузить APK
+        uses: actions/upload-artifact@v4
         with:
-          name: quiz-apk
-          path: app/build/outputs/apk/debug/*.apk
+          name: kvizard-release-apk
+          path: app/build/outputs/apk/release/*.apk
