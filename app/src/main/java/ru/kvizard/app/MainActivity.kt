@@ -107,7 +107,21 @@ private val RANKS = listOf(
 private fun rankOf(xp: Int) = RANKS.last { xp >= it.from }
 private fun nextRank(xp: Int) = RANKS.firstOrNull { it.from > xp }
 
-data class RoundResult(val correct: Int, val gained: Int, val oldXp: Int, val newXp: Int, val newRecord: Boolean)
+data class AnswerReview(
+    val question: String,
+    val selectedAnswer: String?,
+    val correctAnswer: String,
+    val wasCorrect: Boolean
+)
+data class RoundResult(
+    val correct: Int,
+    val gained: Int,
+    val oldXp: Int,
+    val newXp: Int,
+    val newRecord: Boolean,
+    val answers: List<AnswerReview>,
+    val challenge: Boolean
+)
 
 enum class Screen { MENU, GAME, RESULT }
 enum class OptState { IDLE, CORRECT, WRONG, DIM }
@@ -130,14 +144,32 @@ fun App(prefs: SharedPreferences) {
     var round by remember { mutableStateOf(listOf<Question>()) }
     var xp by remember { mutableIntStateOf(prefs.getInt("xp", 0)) }
     var best by remember { mutableIntStateOf(prefs.getInt("best", 0)) }
-    var result by remember { mutableStateOf(RoundResult(0, 0, 0, 0, false)) }
+    var result by remember { mutableStateOf(RoundResult(0, 0, 0, 0, false, emptyList(), false)) }
+    var challengeMode by remember { mutableStateOf(false) }
 
-    fun start(cat: Category?) {
+    fun start(cat: Category?, challenge: Boolean = false) {
         category = cat
-        val all = Category.values().flatMap { it.questions }
-val selected = cat?.questions.orEmpty()
-val pool = (selected + all.filterNot { it in selected }).distinct()
-        round = pool.shuffled().take(QUESTIONS_PER_ROUND).map { it.toQuestion() }
+        challengeMode = challenge
+        val all = Category.values().flatMap { it.questions }.distinct()
+
+        fun choose(level: Difficulty, count: Int): List<Raw> {
+            val preferred = if (cat == null || cat == Category.MIXED) {
+                emptyList()
+            } else {
+                cat.questions.filter { it.difficulty == level }.shuffled()
+            }
+            val rest = all.filter { it.difficulty == level && it !in preferred }.shuffled()
+            return (preferred + rest).take(count)
+        }
+
+        val selected = if (challenge) {
+            all.filter { it.difficulty == Difficulty.HARD }.shuffled().take(QUESTIONS_PER_ROUND)
+        } else {
+            choose(Difficulty.EASY, 8) +
+                choose(Difficulty.MEDIUM, 9) +
+                choose(Difficulty.HARD, 8)
+        }
+        round = selected.map { it.toQuestion() }
         screen = Screen.GAME
     }
 
@@ -147,26 +179,27 @@ val pool = (selected + all.filterNot { it in selected }).distinct()
         Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 when (screen) {
-                    Screen.MENU -> MenuScreen(xp, best, onStart = { c -> start(c) })
+                    Screen.MENU -> MenuScreen(xp, best, onStart = { c -> start(c) }, onChallenge = { start(null, true) })
                     Screen.GAME -> GameScreen(
                         questions = round,
                         category = category,
                         onExit = { screen = Screen.MENU },
-                        onFinish = { correct, gained ->
+                        challenge = challengeMode,
+                        onFinish = { correct, gained, answers, isChallenge ->
                             val oldXp = xp
                             val newXp = oldXp + gained
                             val record = correct > best
                             xp = newXp
                             if (record) best = correct
                             prefs.edit().putInt("xp", newXp).putInt("best", best).apply()
-                            result = RoundResult(correct, gained, oldXp, newXp, record)
+                            result = RoundResult(correct, gained, oldXp, newXp, record, answers, isChallenge)
                             screen = Screen.RESULT
                         }
                     )
                     Screen.RESULT -> ResultScreen(
                         r = result,
                         total = round.size,
-                        onAgain = { start(category) },
+                        onAgain = { start(category, challengeMode) },
                         onMenu = { screen = Screen.MENU }
                     )
                 }
@@ -278,7 +311,7 @@ fun ManaBar(progress: Float, modifier: Modifier = Modifier) {
 
 // ---------- Меню ----------
 @Composable
-fun MenuScreen(xp: Int, best: Int, onStart: (Category?) -> Unit) {
+fun MenuScreen(xp: Int, best: Int, onStart: (Category?) -> Unit, onChallenge: () -> Unit) {
     val rank = rankOf(xp)
     val next = nextRank(xp)
     val progress = if (next == null) 1f else (xp - rank.from).toFloat() / (next.from - rank.from)
@@ -320,6 +353,12 @@ fun MenuScreen(xp: Int, best: Int, onStart: (Category?) -> Unit) {
 
         Spacer(Modifier.height(22.dp))
         MagicButton("🎲  Случайный раунд", Modifier.fillMaxWidth()) { onStart(null) }
+        Spacer(Modifier.height(10.dp))
+        MagicButton(
+            "🧙  Испытание Архимага",
+            Modifier.fillMaxWidth(),
+            colors = listOf(Coral, Gold)
+        ) { onChallenge() }
         Spacer(Modifier.height(18.dp))
         Text("Или выберите путь", color = TextDim, fontSize = 13.sp)
         Spacer(Modifier.height(12.dp))
@@ -353,8 +392,9 @@ fun CategoryTile(cat: Category, modifier: Modifier, onClick: () -> Unit) {
 fun GameScreen(
     questions: List<Question>,
     category: Category?,
+    challenge: Boolean,
     onExit: () -> Unit,
-    onFinish: (correct: Int, gained: Int) -> Unit
+    onFinish: (correct: Int, gained: Int, answers: List<AnswerReview>, challenge: Boolean) -> Unit
 ) {
     var index by remember { mutableIntStateOf(0) }
     var selected by remember { mutableStateOf<Int?>(null) }
@@ -363,25 +403,30 @@ fun GameScreen(
     var correctCount by remember { mutableIntStateOf(0) }
     var streak by remember { mutableIntStateOf(0) }
     var gained by remember { mutableIntStateOf(0) }
+    var answers by remember { mutableStateOf(listOf<AnswerReview>()) }
     val shake = remember { Animatable(0f) }
 
-    LaunchedEffect(index, selected, timedout) {
-        if (selected == null && !timedout) {
+    LaunchedEffect(index, selected, timedOut) {
+        if (selected == null && !timedOut) {
             secondsLeft = 20
-            while (secondsLeft > 0 && selected == null && !timedout) {
+            while (secondsLeft > 0 && selected == null && !timedOut) {
                 delay(1000)
-                if (selected == null && !timedout) secondsLeft--
+                if (selected == null && !timedOut) secondsLeft--
             }
-            if (secondsLeft == 0 && selected == null) {
-                timedout = true
+            if (secondsLeft == 0 && selected == null && !timedOut) {
+                timedOut = true
                 streak = 0
+                val current = questions[index]
+                answers = answers + AnswerReview(
+                    current.text, null, current.options[current.correct], false
+                )
             }
         }
     }
     val q = questions[index]
     val accent = category?.let { Color(it.accent) } ?: Gold
     val last = index == questions.lastIndex
-    val answered = selected != null || timedout
+    val answered = selected != null || timedOut
     val wasRight = selected == q.correct
 
     LaunchedEffect(index, selected) {
@@ -404,7 +449,7 @@ fun GameScreen(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
-                "${category?.emoji ?: "🎲"} ${category?.title ?: "Микс"}",
+                if (challenge) "🧙 Испытание Архимага" else "${category?.emoji ?: "🎲"} ${category?.title ?: "Микс"}",
                 color = TextMain, fontWeight = FontWeight.SemiBold, fontSize = 16.sp
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -418,7 +463,10 @@ fun GameScreen(
         }
 
         ManaBar((index + (if (answered) 1 else 0)).toFloat() / questions.size)
-        Text("Вопрос ${index + 1} из ${questions.size}", color = TextDim, fontSize = 12.sp)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("Вопрос ${index + 1} из ${questions.size}", color = TextDim, fontSize = 12.sp)
+            Text("⏱ $secondsLeft сек.", color = if (secondsLeft <= 5) Coral else Gold, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+        }
 
         Box(
             Modifier
@@ -447,12 +495,16 @@ fun GameScreen(
                 accent = accent,
                 shakeX = if (i == selected) shake.value else 0f
             ) {
-                if (selected == null) {
+                if (selected == null && !timedOut) {
                     selected = i
+                    answers = answers + AnswerReview(
+                        q.text, q.options[i], q.options[q.correct], i == q.correct
+                    )
                     if (i == q.correct) {
                         correctCount++
                         streak++
-                        gained += 10 + minOf(streak, 5) * 2
+                        val baseXp = 10 + minOf(streak, 5) * 2
+                        gained += baseXp * if (challenge) 2 else 1
                     } else {
                         streak = 0
                     }
@@ -462,7 +514,9 @@ fun GameScreen(
 
         if (answered) {
             Text(
-                if (wasRight) "Верно! +${10 + minOf(streak, 5) * 2} XP ✨" else "Мимо! Верный ответ подсвечен.",
+                if (timedOut) "Время вышло! Верный ответ подсвечен."
+                else if (wasRight) "Верно! +${(10 + minOf(streak, 5) * 2) * if (challenge) 2 else 1} XP ✨"
+                else "Мимо! Верный ответ подсвечен.",
                 color = if (wasRight) Mint else Coral,
                 fontWeight = FontWeight.Bold,
                 fontSize = 16.sp,
@@ -474,11 +528,11 @@ fun GameScreen(
                 Modifier.fillMaxWidth()
             ) {
                 if (last) {
-                    onFinish(correctCount, gained)
+                    onFinish(correctCount, gained, answers, challenge)
                 } else {
                     index++
                     selected = null
-                    timedout = false
+                    timedOut = false
                     secondsLeft = 20
                 }
             }
@@ -546,8 +600,8 @@ fun ResultScreen(r: RoundResult, total: Int, onAgain: () -> Unit, onMenu: () -> 
 
     val headline = when {
         r.correct == total -> "Безупречно!"
-        r.correct >= 7 -> "Мощное заклинание!"
-        r.correct >= 4 -> "Неплохо, маг!"
+        r.correct >= 20 -> "Мощное заклинание!"
+        r.correct >= 14 -> "Неплохо, маг!"
         else -> "Магия требует практики"
     }
 
@@ -581,13 +635,33 @@ fun ResultScreen(r: RoundResult, total: Int, onAgain: () -> Unit, onMenu: () -> 
         }
 
         Text(headline, color = TextMain, fontSize = 24.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+        if (r.challenge) Text("🧙 Испытание Архимага", color = Gold, fontWeight = FontWeight.Bold)
         Text("+${r.gained} XP", color = Gold, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        val skipped = r.answers.count { it.selectedAnswer == null }
+        val wrong = total - r.correct - skipped
+        Text("Ошибок: $wrong  •  Пропусков: $skipped", color = TextDim, fontSize = 13.sp)
         if (levelUp) {
             Text("🎉 Новое звание: ${newRank.title}!", color = Mint, fontSize = 18.sp, fontWeight = FontWeight.Bold)
         } else {
             Text("Звание: ${newRank.title}", color = TextDim, fontSize = 14.sp)
         }
         if (r.newRecord) Text("🏆 Новый рекорд!", color = Gold, fontWeight = FontWeight.Bold)
+
+        Text("Разбор ответов", color = TextMain, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+        r.answers.forEachIndexed { i, item ->
+            Column(
+                Modifier.fillMaxWidth().glass(if (item.wasCorrect) Mint else Coral).padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text("${i + 1}. ${item.question}", color = TextMain, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                Text(
+                    "Ваш ответ: ${item.selectedAnswer ?: "Время вышло — пропуск"}",
+                    color = if (item.wasCorrect) Mint else Coral,
+                    fontSize = 12.sp
+                )
+                Text("Правильно: ${item.correctAnswer}", color = Mint, fontSize = 12.sp)
+            }
+        }
 
         Spacer(Modifier.height(8.dp))
         MagicButton("Ещё раунд", Modifier.fillMaxWidth()) { onAgain() }
