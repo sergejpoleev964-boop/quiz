@@ -134,7 +134,9 @@ fun App(prefs: SharedPreferences) {
 
     fun start(cat: Category?) {
         category = cat
-        val pool = cat?.questions ?: Category.values().flatMap { it.questions }
+        val all = Category.values().flatMap { it.questions }
+val selected = cat?.questions.orEmpty()
+val pool = (selected + all.filterNot { it in selected }).distinct()
         round = pool.shuffled().take(QUESTIONS_PER_ROUND).map { it.toQuestion() }
         screen = Screen.GAME
     }
