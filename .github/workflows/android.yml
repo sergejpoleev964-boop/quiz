@@ -12,8 +12,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Распаковать проект
-        run: unzip -o project.zip -d .
 
       - uses: actions/setup-java@v4
         with:
